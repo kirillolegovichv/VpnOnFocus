@@ -1,0 +1,258 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Timer = System.Windows.Forms.Timer;
+
+namespace VpnOnFocus;
+
+internal sealed record MonitorStatus(string Message, bool IsError = false, bool MonitorUnavailable = false);
+
+internal sealed class WindowMonitor : IDisposable
+{
+    private const uint ForegroundChanged = 0x0003;
+    private const uint Restored = 0x0017;
+    private const uint Destroyed = 0x8001;
+    private const uint Shown = 0x8002;
+    private const uint Hidden = 0x8003;
+    private const uint LocationChanged = 0x800B;
+    private const int HappLaunchWindowMilliseconds = 1200;
+
+    private readonly Thread _thread;
+    private readonly Action<MonitorStatus> _report;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly Dictionary<nint, WatchedWindow> _windows = new();
+    private readonly WinEventCallback _callback;
+    private Settings? _requestedSettings;
+    private Settings? _settings;
+    private nint _foreground;
+    private ConnectRequest? _pending;
+    private Task? _connection;
+    private long _lastHappLaunch = -HappLaunchWindowMilliseconds;
+
+    public WindowMonitor(Settings? settings, Action<MonitorStatus> report)
+    {
+        _requestedSettings = settings;
+        _report = report;
+        _callback = OnWindowEvent;
+        _thread = new Thread(Run) { IsBackground = true, Name = "VPN window monitor" };
+        _thread.SetApartmentState(ApartmentState.STA);
+        _thread.Start();
+    }
+
+    public void Apply(Settings settings) => Volatile.Write(ref _requestedSettings, settings);
+
+    private void Run()
+    {
+        var hooks = new List<nint>();
+        try
+        {
+            foreach (var (first, last) in new[]
+                     {
+                         (ForegroundChanged, ForegroundChanged), (Restored, Restored),
+                         (Destroyed, Hidden), (LocationChanged, LocationChanged)
+                     })
+            {
+                var hook = SetWinEventHook(first, last, 0, _callback, 0, 0, 0);
+                if (hook == 0)
+                {
+                    _report(new MonitorStatus("Не удалось подписаться на события окон Windows.", true, true));
+                    return;
+                }
+
+                hooks.Add(hook);
+            }
+
+            using var timer = new Timer { Interval = 125 };
+            timer.Tick += (_, _) => Tick();
+            timer.Start();
+            Application.Run();
+        }
+        finally
+        {
+            foreach (var hook in hooks)
+                UnhookWinEvent(hook);
+        }
+    }
+
+    private void Tick()
+    {
+        if (_shutdown.IsCancellationRequested)
+        {
+            Application.ExitThread();
+            return;
+        }
+
+        var requested = Volatile.Read(ref _requestedSettings);
+        if (!ReferenceEquals(requested, _settings))
+        {
+            _settings = requested;
+            _pending = null;
+            _foreground = 0;
+            _windows.Clear();
+
+            if (_settings?.Applications.Length > 0)
+            {
+                foreach (var window in WindowCatalog.OpenWindows())
+                    GetWatchedWindow(window);
+            }
+        }
+
+        if (_settings?.Applications.Length is not > 0)
+            return;
+
+        ObserveForeground(GetForegroundWindow());
+        if (_pending is not { } request || _connection is { IsCompleted: false })
+            return;
+
+        _pending = null;
+        if (request.Settings.Vpn == VpnKind.Happ)
+            _lastHappLaunch = Environment.TickCount64;
+
+        var cancellation = _shutdown.Token;
+        _connection = Task.Run(() => ConnectAsync(request, cancellation));
+    }
+
+    private void OnWindowEvent(nint hook, uint type, nint window, int objectId, int childId, uint threadId, uint time)
+    {
+        if (window == 0 || objectId != 0 || childId != 0 || _settings?.Applications.Length is not > 0)
+            return;
+
+        switch (type)
+        {
+            case ForegroundChanged:
+                ObserveForeground(window);
+                break;
+            case Destroyed:
+            case Hidden:
+                _windows.Remove(window);
+                if (_foreground == window)
+                    _foreground = 0;
+                break;
+            case Shown:
+                if (!IsIconic(window) && GetWatchedWindow(window) is { } shown)
+                    Activate(shown);
+                break;
+            case Restored:
+                if (GetWatchedWindow(window) is { } restored)
+                    Activate(restored);
+                break;
+            case LocationChanged:
+                if (_windows.TryGetValue(window, out var resized))
+                {
+                    var maximized = IsZoomed(window) && !IsIconic(window);
+                    if (maximized && !resized.Maximized)
+                        Activate(resized);
+
+                    resized.Maximized = maximized;
+                }
+                break;
+        }
+    }
+
+    private void ObserveForeground(nint window)
+    {
+        if (_foreground == window)
+            return;
+
+        _foreground = window;
+        if (!IsIconic(window) && GetWatchedWindow(window, foreground: true) is { } watched)
+            Activate(watched);
+    }
+
+    private WatchedWindow? GetWatchedWindow(nint window, bool foreground = false)
+    {
+        var processId = WindowCatalog.ProcessId(window);
+        if (_windows.TryGetValue(window, out var cached) && cached.ProcessId == processId)
+            return cached;
+
+        if (!WindowCatalog.IsAppWindow(window, processId, foreground) || WindowCatalog.Identify(window, processId) is not { } app)
+            return null;
+
+        var rule = Array.Find(_settings!.Applications, rule => rule.Matches(app));
+        if (rule is null)
+            return null;
+
+        var result = new WatchedWindow(processId, rule.Name, IsZoomed(window),
+            string.Equals(Path.GetFileName(app.ExecutablePath), "Happ.exe", StringComparison.OrdinalIgnoreCase));
+        _windows[window] = result;
+        return result;
+    }
+
+    private void Activate(WatchedWindow window)
+    {
+        var now = Environment.TickCount64;
+        // Opening or restoring a window can also emit a foreground and a resize event.
+        if (now - window.LastActivation < 300)
+            return;
+
+        window.LastActivation = now;
+        if (_settings!.Vpn == VpnKind.Happ && window.IsHapp && now - _lastHappLaunch < HappLaunchWindowMilliseconds)
+            return;
+
+        _pending = new ConnectRequest(_settings, window.AppName);
+    }
+
+    private async Task ConnectAsync(ConnectRequest request, CancellationToken cancellation)
+    {
+        MonitorStatus status;
+        try
+        {
+            var result = await VpnClient.ConnectAsync(request.Settings, cancellation).ConfigureAwait(false);
+            status = new MonitorStatus($"{DateTime.Now:HH:mm} · {request.AppName} · {result}");
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException
+                                      or UnauthorizedAccessException or TimeoutException)
+        {
+            var message = error is Win32Exception { NativeErrorCode: 1155 } && request.Settings.Vpn == VpnKind.Happ
+                ? "Windows не нашла обработчик Happ. Проверьте установку Happ."
+                : error.Message;
+            status = new MonitorStatus($"{DateTime.Now:HH:mm} · {request.AppName} · {message}", true);
+        }
+
+        if (!cancellation.IsCancellationRequested && ReferenceEquals(request.Settings, Volatile.Read(ref _requestedSettings)))
+            _report(status);
+    }
+
+    public void Dispose()
+    {
+        _shutdown.Cancel();
+        _thread.Join();
+        if (_connection is null || _connection.IsCompleted)
+            _shutdown.Dispose();
+        else
+            _ = _connection.ContinueWith(_ => _shutdown.Dispose(), TaskScheduler.Default);
+    }
+
+    private sealed record ConnectRequest(Settings Settings, string AppName);
+
+    private sealed class WatchedWindow(uint processId, string appName, bool maximized, bool isHapp)
+    {
+        public uint ProcessId { get; } = processId;
+        public string AppName { get; } = appName;
+        public bool IsHapp { get; } = isHapp;
+        public bool Maximized { get; set; } = maximized;
+        public long LastActivation { get; set; } = -300;
+    }
+
+    private delegate void WinEventCallback(nint hook, uint type, nint window, int objectId, int childId,
+        uint threadId, uint time);
+
+    [DllImport("user32.dll")]
+    private static extern nint SetWinEventHook(uint eventMin, uint eventMax, nint module, WinEventCallback callback,
+        uint processId, uint threadId, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(nint hook);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(nint window);
+}
