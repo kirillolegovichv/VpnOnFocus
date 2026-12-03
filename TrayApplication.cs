@@ -65,7 +65,7 @@ internal sealed class TrayApplication : ApplicationContext
     private static MonitorStatus CurrentStatus(Settings? settings) => new(settings switch
     {
         null => "Сохраните настройки, чтобы начать мониторинг.",
-        { HasAppRules: false } => "Мониторинг приостановлен. Выберите хотя бы одно приложение.",
+        { HasRules: false } => "Мониторинг приостановлен. Добавьте приложение или сайт.",
         _ => "Мониторинг активен."
     });
 

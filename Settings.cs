@@ -30,9 +30,14 @@ internal sealed record Settings(VpnKind Vpn, VpnProfile? WindowsProfile, AppRule
 {
     public bool StartWithWindows { get; init; } = true;
     public AppRule[] DisconnectApplications { get; init; } = [];
+    public string[] ConnectDomains { get; init; } = [];
+    public string[] DisconnectDomains { get; init; } = [];
 
     [JsonIgnore]
-    public bool HasAppRules => Applications.Length > 0 || DisconnectApplications.Length > 0;
+    public bool HasRules => Applications.Length > 0 || DisconnectApplications.Length > 0 || HasSiteRules;
+
+    [JsonIgnore]
+    public bool HasSiteRules => ConnectDomains.Length > 0 || DisconnectDomains.Length > 0;
 
     public static readonly AppRule[] DefaultApplications =
     [
@@ -67,7 +72,11 @@ internal static class SettingsFile
                 throw new JsonException("В файле настроек отсутствуют обязательные поля.");
             }
 
-            return settings;
+            return settings with
+            {
+                ConnectDomains = LoadDomains(settings.ConnectDomains),
+                DisconnectDomains = LoadDomains(settings.DisconnectDomains)
+            };
         }
         catch (FileNotFoundException)
         {
@@ -81,6 +90,16 @@ internal static class SettingsFile
 
     private static bool HasInvalidRules(AppRule[]? rules) => rules is null ||
         rules.Any(rule => rule is null || string.IsNullOrWhiteSpace(rule.Name) || string.IsNullOrWhiteSpace(rule.Value));
+
+    private static string[] LoadDomains(string[]? domains)
+    {
+        if (domains is null)
+            throw new JsonException("В файле настроек отсутствует список сайтов.");
+
+        return domains.Select(address => SiteRules.ReadDomain(address)
+            ?? throw new JsonException($"Некорректный адрес сайта: {address}"))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
 
     public static void Save(Settings settings)
     {

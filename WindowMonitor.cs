@@ -15,15 +15,20 @@ internal sealed class WindowMonitor : IDisposable
     private const uint Hidden = 0x8003;
     private const uint LocationChanged = 0x800B;
     private const int HappLaunchWindowMilliseconds = 1200;
+    private const int BrowserReadIntervalMilliseconds = 250;
 
     private readonly Thread _thread;
     private readonly Action<MonitorStatus> _report;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Dictionary<nint, WatchedWindow> _windows = new();
+    private readonly BrowserAddress _browserAddress = new();
     private readonly WinEventCallback _callback;
     private Settings? _requestedSettings;
     private Settings? _settings;
     private nint _foreground;
+    private BrowserFocus? _browserFocus;
+    private Task<BrowserSample>? _browserRead;
+    private long _nextBrowserRead;
     private VpnRequest? _pending;
     private Task? _vpnOperation;
     private VpnAction? _lastAction;
@@ -89,19 +94,21 @@ internal sealed class WindowMonitor : IDisposable
             _pending = null;
             _lastAction = null;
             _foreground = 0;
+            _browserFocus = null;
             _windows.Clear();
 
-            if (_settings?.HasAppRules == true)
+            if (_settings?.HasRules == true)
             {
                 foreach (var window in WindowCatalog.OpenWindows())
                     GetWatchedWindow(window);
             }
         }
 
-        if (_settings?.HasAppRules != true)
+        if (_settings?.HasRules != true)
             return;
 
         ObserveForeground(GetForegroundWindow());
+        ObserveBrowser();
         if (_pending is not { } request || _vpnOperation is { IsCompleted: false })
             return;
 
@@ -115,7 +122,7 @@ internal sealed class WindowMonitor : IDisposable
 
     private void OnWindowEvent(nint hook, uint type, nint window, int objectId, int childId, uint threadId, uint time)
     {
-        if (window == 0 || objectId != 0 || childId != 0 || _settings?.HasAppRules != true)
+        if (window == 0 || objectId != 0 || childId != 0 || _settings?.HasRules != true)
             return;
 
         switch (type)
@@ -127,7 +134,7 @@ internal sealed class WindowMonitor : IDisposable
             case Hidden:
                 _windows.Remove(window);
                 if (_foreground == window)
-                    _foreground = 0;
+                    ObserveForeground(0);
                 break;
             case Shown:
                 if (!IsIconic(window) && GetWatchedWindow(window) is { } shown)
@@ -156,8 +163,76 @@ internal sealed class WindowMonitor : IDisposable
             return;
 
         _foreground = window;
-        if (!IsIconic(window) && GetWatchedWindow(window, foreground: true) is { } watched)
+        _browserFocus = null;
+        if (_pending?.Browser is not null)
+            _pending = null;
+
+        if (window == 0 || IsIconic(window) || GetWatchedWindow(window, foreground: true) is not { } watched)
+            return;
+
+        if (watched.IsBrowser)
+        {
+            _pending = null;
+            _browserFocus = new BrowserFocus(window, watched);
+            _nextBrowserRead = 0;
+        }
+        else
+        {
             Activate(watched);
+        }
+    }
+
+    private void ObserveBrowser()
+    {
+        if (_browserRead is { IsCompleted: true } read)
+        {
+            _browserRead = null;
+            if (read.IsCompletedSuccessfully)
+                ApplyBrowserSample(read.Result);
+            else
+                _ = read.Exception;
+        }
+
+        var now = Environment.TickCount64;
+        if (_browserFocus is not { } focus || _browserRead is not null || now < _nextBrowserRead)
+            return;
+
+        _nextBrowserRead = now + BrowserReadIntervalMilliseconds;
+        _browserRead = Task.Run(() =>
+        {
+            var (available, domain) = _browserAddress.Read(focus.Handle, focus.Window.ProcessId);
+            return new BrowserSample(focus, available, domain);
+        });
+    }
+
+    private void ApplyBrowserSample(BrowserSample sample)
+    {
+        var focus = sample.Focus;
+        if (!ReferenceEquals(focus, _browserFocus) || focus.Handle != GetForegroundWindow() ||
+            focus.Window.ProcessId != WindowCatalog.ProcessId(focus.Handle))
+            return;
+
+        if (!sample.Available && (focus.HasReading || Environment.TickCount64 - focus.FocusedAt < 1000))
+            return;
+        if (focus.HasReading && focus.Domain == sample.Domain)
+            return;
+
+        focus.HasReading = true;
+        focus.Domain = sample.Domain;
+        if (_pending?.Browser is not null)
+            _pending = null;
+
+        if (sample.Domain is { } domain && SiteRules.Match(_settings!, domain) is { } action)
+        {
+            focus.HasSiteRule = true;
+            _lastAction = action;
+            _pending = new VpnRequest(_settings!, domain, action, focus);
+        }
+        else
+        {
+            focus.HasSiteRule = false;
+            Activate(focus.Window, focus);
+        }
     }
 
     private WatchedWindow? GetWatchedWindow(nint window, bool foreground = false)
@@ -169,20 +244,24 @@ internal sealed class WindowMonitor : IDisposable
         if (!WindowCatalog.IsAppWindow(window, processId, foreground) || WindowCatalog.Identify(window, processId) is not { } app)
             return null;
 
-        var disconnectRule = Array.Find(_settings!.DisconnectApplications, rule => rule.Matches(app));
+        var browser = _settings!.HasSiteRules && BrowserAddress.Supports(app);
+        var disconnectRule = Array.Find(_settings.DisconnectApplications, rule => rule.Matches(app));
         var rule = disconnectRule ?? Array.Find(_settings.Applications, rule => rule.Matches(app));
-        if (rule is null)
+        if (rule is null && !browser)
             return null;
 
         var action = disconnectRule is null ? VpnAction.Connect : VpnAction.Disconnect;
-        var result = new WatchedWindow(processId, rule.Name, action, IsZoomed(window),
+        var result = new WatchedWindow(processId, rule?.Name, action, IsZoomed(window), browser,
             string.Equals(Path.GetFileName(app.ExecutablePath), "Happ.exe", StringComparison.OrdinalIgnoreCase));
         _windows[window] = result;
         return result;
     }
 
-    private void Activate(WatchedWindow window)
+    private void Activate(WatchedWindow window, BrowserFocus? browser = null)
     {
+        if (window.AppName is null || (browser is null && (window.IsBrowser || _browserFocus?.HasSiteRule == true)))
+            return;
+
         var now = Environment.TickCount64;
         // Opening or restoring a window can also emit a foreground and a resize event.
         if (now - window.LastActivation < 300 && _lastAction == window.Action)
@@ -193,7 +272,7 @@ internal sealed class WindowMonitor : IDisposable
             return;
 
         _lastAction = window.Action;
-        _pending = new VpnRequest(_settings, window.AppName, window.Action);
+        _pending = new VpnRequest(_settings, window.AppName, window.Action, browser);
     }
 
     private async Task ApplyVpnAsync(VpnRequest request, CancellationToken cancellation)
@@ -202,7 +281,7 @@ internal sealed class WindowMonitor : IDisposable
         try
         {
             var result = await VpnClient.ApplyAsync(request.Settings, request.Action, cancellation).ConfigureAwait(false);
-            status = new MonitorStatus($"{DateTime.Now:HH:mm} · {request.AppName} · {result}");
+            status = new MonitorStatus($"{DateTime.Now:HH:mm} · {request.Source} · {result}");
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -214,7 +293,7 @@ internal sealed class WindowMonitor : IDisposable
             var message = error is Win32Exception { NativeErrorCode: 1155 } && request.Settings.Vpn == VpnKind.Happ
                 ? "Windows не нашла обработчик Happ. Проверьте установку Happ."
                 : error.Message;
-            status = new MonitorStatus($"{DateTime.Now:HH:mm} · {request.AppName} · {message}", true);
+            status = new MonitorStatus($"{DateTime.Now:HH:mm} · {request.Source} · {message}", true);
         }
 
         if (!cancellation.IsCancellationRequested && ReferenceEquals(request.Settings, Volatile.Read(ref _requestedSettings)))
@@ -231,13 +310,26 @@ internal sealed class WindowMonitor : IDisposable
             _ = _vpnOperation.ContinueWith(_ => _shutdown.Dispose(), TaskScheduler.Default);
     }
 
-    private sealed record VpnRequest(Settings Settings, string AppName, VpnAction Action);
+    private sealed record VpnRequest(Settings Settings, string Source, VpnAction Action, BrowserFocus? Browser);
 
-    private sealed class WatchedWindow(uint processId, string appName, VpnAction action, bool maximized, bool isHapp)
+    private sealed record BrowserSample(BrowserFocus Focus, bool Available, string? Domain);
+
+    private sealed class BrowserFocus(nint handle, WatchedWindow window)
+    {
+        public nint Handle { get; } = handle;
+        public WatchedWindow Window { get; } = window;
+        public long FocusedAt { get; } = Environment.TickCount64;
+        public bool HasReading { get; set; }
+        public string? Domain { get; set; }
+        public bool HasSiteRule { get; set; }
+    }
+
+    private sealed class WatchedWindow(uint processId, string? appName, VpnAction action, bool maximized, bool isBrowser, bool isHapp)
     {
         public uint ProcessId { get; } = processId;
-        public string AppName { get; } = appName;
+        public string? AppName { get; } = appName;
         public VpnAction Action { get; } = action;
+        public bool IsBrowser { get; } = isBrowser;
         public bool IsHapp { get; } = isHapp;
         public bool Maximized { get; set; } = maximized;
         public long LastActivation { get; set; } = -300;

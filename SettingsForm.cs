@@ -13,6 +13,10 @@ internal sealed class SettingsForm : Form
     private readonly TabControl _appTabs = new() { Dock = DockStyle.Fill };
     private readonly CheckedListBox _connectApps = AppList("Приложения для включения VPN");
     private readonly CheckedListBox _disconnectApps = AppList("Приложения для отключения VPN");
+    private readonly TabControl _rulesTabs = new() { Dock = DockStyle.Fill };
+    private readonly TabPage _siteTab = new("Сайты");
+    private readonly TextBox _connectDomains = SiteList("Сайты для включения VPN");
+    private readonly TextBox _disconnectDomains = SiteList("Сайты для отключения VPN");
     private readonly Label _status = new()
     {
         Dock = DockStyle.Fill,
@@ -32,8 +36,10 @@ internal sealed class SettingsForm : Form
         _initialProfile = settings.WindowsProfile;
         _addedApps = new List<AppRule>(settings.Applications.Concat(settings.DisconnectApplications));
         _startWithWindows.Checked = settings.StartWithWindows;
+        _connectDomains.Lines = settings.ConnectDomains;
+        _disconnectDomains.Lines = settings.DisconnectDomains;
 
-        Text = "VPN при открытии приложений";
+        Text = "VPN по приложениям и сайтам";
         Icon = SystemIcons.Application;
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(620, 480);
@@ -52,6 +58,20 @@ internal sealed class SettingsForm : Form
         browse.Click += (_, _) => BrowseExecutable();
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false };
         actions.Controls.AddRange([refresh, browse]);
+        AddAppTab("Подключать VPN", _connectApps, _disconnectApps);
+        AddAppTab("Отключать VPN", _disconnectApps, _connectApps);
+
+        var appLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+        appLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        appLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        appLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        appLayout.Controls.Add(_appTabs, 0, 0);
+        appLayout.Controls.Add(actions, 0, 1);
+        var appPage = new TabPage("Приложения");
+        appPage.Controls.Add(appLayout);
+        _rulesTabs.TabPages.Add(appPage);
+        _siteTab.Controls.Add(CreateSiteLayout());
+        _rulesTabs.TabPages.Add(_siteTab);
 
         var saveButton = new Button
         {
@@ -79,26 +99,22 @@ internal sealed class SettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 8,
+            RowCount = 6,
             Padding = new Padding(18)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var row = 0; row < layout.RowCount; row++)
-            layout.RowStyles.Add(row == 4 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(row == 3 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
 
-        var heading = Caption("VPN по активному окну");
+        var heading = Caption("VPN по приложениям и сайтам");
         heading.Font = new Font(Font.FontFamily, 18, FontStyle.Bold);
         heading.Margin = new Padding(0, 0, 0, 14);
         layout.Controls.Add(heading, 0, 0);
         layout.Controls.Add(Field("VPN-клиент", _client), 0, 1);
         layout.Controls.Add(_profileRow, 0, 2);
-        AddAppTab("Подключать VPN", _connectApps, _disconnectApps);
-        AddAppTab("Отключать VPN", _disconnectApps, _connectApps);
-        layout.Controls.Add(Caption("Приложения"), 0, 3);
-        layout.Controls.Add(_appTabs, 0, 4);
-        layout.Controls.Add(actions, 0, 5);
-        layout.Controls.Add(_startWithWindows, 0, 6);
-        layout.Controls.Add(footer, 0, 7);
+        layout.Controls.Add(_rulesTabs, 0, 3);
+        layout.Controls.Add(_startWithWindows, 0, 4);
+        layout.Controls.Add(footer, 0, 5);
         Controls.Add(layout);
 
         _client.SelectedIndexChanged += (_, _) =>
@@ -123,6 +139,40 @@ internal sealed class SettingsForm : Form
         DisplayMember = nameof(AppRule.Name),
         AccessibleName = accessibleName
     };
+
+    private static TextBox SiteList(string accessibleName) => new()
+    {
+        Dock = DockStyle.Fill,
+        Multiline = true,
+        WordWrap = false,
+        ScrollBars = ScrollBars.Both,
+        AccessibleName = accessibleName
+    };
+
+    private TableLayoutPanel CreateSiteLayout()
+    {
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 3,
+            Padding = new Padding(6)
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var hint = Caption("Один домен или ссылка на строку. Поддомены включены.");
+        layout.Controls.Add(hint, 0, 0);
+        layout.SetColumnSpan(hint, 2);
+        layout.Controls.Add(Caption("Подключать VPN"), 0, 1);
+        layout.Controls.Add(Caption("Отключать VPN"), 1, 1);
+        layout.Controls.Add(_connectDomains, 0, 2);
+        layout.Controls.Add(_disconnectDomains, 1, 2);
+        return layout;
+    }
 
     private void AddAppTab(string title, CheckedListBox apps, CheckedListBox otherApps)
     {
@@ -241,12 +291,48 @@ internal sealed class SettingsForm : Form
             return;
         }
 
+        if (!TryReadSites(_connectDomains, out var connectDomains) || !TryReadSites(_disconnectDomains, out var disconnectDomains))
+            return;
+
+        if (connectDomains.Intersect(disconnectDomains, StringComparer.OrdinalIgnoreCase).FirstOrDefault() is { } duplicate)
+        {
+            _rulesTabs.SelectedTab = _siteTab;
+            SetStatus(new MonitorStatus($"Домен {duplicate} указан в обоих списках. Оставьте одно действие.", true));
+            return;
+        }
+
         _save(new Settings(IsWindowsVpn ? VpnKind.Windows : VpnKind.Happ, IsWindowsVpn ? profile : null,
             CheckedApps(_connectApps))
         {
             StartWithWindows = _startWithWindows.Checked,
-            DisconnectApplications = CheckedApps(_disconnectApps)
+            DisconnectApplications = CheckedApps(_disconnectApps),
+            ConnectDomains = connectDomains,
+            DisconnectDomains = disconnectDomains
         });
+    }
+
+    private bool TryReadSites(TextBox input, out string[] domains)
+    {
+        var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var address in input.Lines)
+        {
+            if (string.IsNullOrWhiteSpace(address))
+                continue;
+
+            if (SiteRules.ReadDomain(address) is not { } domain)
+            {
+                _rulesTabs.SelectedTab = _siteTab;
+                input.Focus();
+                SetStatus(new MonitorStatus($"Не удалось распознать адрес сайта «{address.Trim()}».", true));
+                domains = [];
+                return false;
+            }
+
+            selected.Add(domain);
+        }
+
+        domains = selected.ToArray();
+        return true;
     }
 
     public void SetStatus(MonitorStatus status)
