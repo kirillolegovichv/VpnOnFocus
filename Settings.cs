@@ -28,6 +28,8 @@ internal sealed record VpnProfile(string Name, string Phonebook)
 
 internal sealed record Settings(VpnKind Vpn, VpnProfile? WindowsProfile, AppRule[] Applications)
 {
+    public bool StartWithWindows { get; init; } = true;
+
     public static readonly AppRule[] DefaultApplications =
     [
         new("ChatGPT", MatchKind.ExecutableName, "ChatGPT.exe"),

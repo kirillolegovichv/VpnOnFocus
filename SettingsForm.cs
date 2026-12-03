@@ -4,6 +4,12 @@ internal sealed class SettingsForm : Form
 {
     private readonly ComboBox _client = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly ComboBox _profiles = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly CheckBox _startWithWindows = new()
+    {
+        Text = "Запускать при входе в Windows",
+        AutoSize = true,
+        Anchor = AnchorStyles.Left
+    };
     private readonly CheckedListBox _apps = new()
     {
         Dock = DockStyle.Fill,
@@ -30,6 +36,7 @@ internal sealed class SettingsForm : Form
         _save = save;
         _initialProfile = settings.WindowsProfile;
         _addedApps = new List<AppRule>(settings.Applications);
+        _startWithWindows.Checked = settings.StartWithWindows;
 
         Text = "VPN при открытии приложений";
         Icon = SystemIcons.Application;
@@ -77,7 +84,7 @@ internal sealed class SettingsForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 7,
+            RowCount = 8,
             Padding = new Padding(18)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -93,7 +100,8 @@ internal sealed class SettingsForm : Form
         layout.Controls.Add(Caption("Подключать VPN для этих приложений"), 0, 3);
         layout.Controls.Add(_apps, 0, 4);
         layout.Controls.Add(actions, 0, 5);
-        layout.Controls.Add(footer, 0, 6);
+        layout.Controls.Add(_startWithWindows, 0, 6);
+        layout.Controls.Add(footer, 0, 7);
         Controls.Add(layout);
 
         _client.SelectedIndexChanged += (_, _) =>
@@ -200,7 +208,10 @@ internal sealed class SettingsForm : Form
             return;
         }
 
-        _save(new Settings(IsWindowsVpn ? VpnKind.Windows : VpnKind.Happ, IsWindowsVpn ? profile : null, CheckedApps()));
+        _save(new Settings(IsWindowsVpn ? VpnKind.Windows : VpnKind.Happ, IsWindowsVpn ? profile : null, CheckedApps())
+        {
+            StartWithWindows = _startWithWindows.Checked
+        });
     }
 
     public void SetStatus(MonitorStatus status)

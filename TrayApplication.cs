@@ -1,5 +1,3 @@
-using System.Text.Json;
-
 namespace VpnOnFocus;
 
 internal sealed class TrayApplication : ApplicationContext
@@ -9,23 +7,17 @@ internal sealed class TrayApplication : ApplicationContext
     private readonly NotifyIcon _tray;
     private readonly WindowMonitor _monitor;
     private MonitorStatus? _monitorError;
+    private string? _startupError;
     private bool _disposed;
 
-    public TrayApplication()
+    public TrayApplication(bool startInTray, Settings? settings, string? loadError)
     {
-        Settings? settings = null;
-        string? loadError = null;
-        try
-        {
-            settings = SettingsFile.Load();
-        }
-        catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException)
-        {
-            loadError = $"Не удалось загрузить настройки. {error.Message}";
-        }
+        var initialSettings = settings ?? Settings.Default;
+        if (!startInTray && loadError is null)
+            _startupError = WindowsStartup.Apply(initialSettings.StartWithWindows);
 
-        _form = new SettingsForm(settings ?? Settings.Default, Save);
-        MainForm = _form;
+        _form = new SettingsForm(initialSettings, Save);
+        _form.FormClosed += (_, _) => ExitThread();
 
         _menu = new ContextMenuStrip();
         _menu.Items.Add("Настройки", null, (_, _) => ShowSettings());
@@ -35,8 +27,12 @@ internal sealed class TrayApplication : ApplicationContext
         _tray.DoubleClick += (_, _) => ShowSettings();
         _tray.Visible = true;
 
-        _form.SetStatus(loadError is null ? CurrentStatus(settings) : new MonitorStatus(loadError, true));
-        _form.Show();
+        SetStatus(loadError is null ? CurrentStatus(settings) : new MonitorStatus(loadError, true));
+        if (startInTray)
+            _ = _form.Handle;
+        else
+            _form.Show();
+
         _monitor = new WindowMonitor(settings, Report);
     }
 
@@ -48,13 +44,22 @@ internal sealed class TrayApplication : ApplicationContext
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            _form.SetStatus(new MonitorStatus($"Не удалось сохранить настройки. {error.Message}", true));
+            SetStatus(new MonitorStatus($"Не удалось сохранить настройки. {error.Message}", true));
             return;
         }
 
+        _startupError = WindowsStartup.Apply(settings.StartWithWindows);
         _monitor.Apply(settings);
         var status = CurrentStatus(settings);
-        _form.SetStatus(_monitorError ?? status with { Message = $"Настройки сохранены. {status.Message}" });
+        SetStatus(_monitorError ?? status with { Message = $"Настройки сохранены. {status.Message}" });
+    }
+
+    private void SetStatus(MonitorStatus status)
+    {
+        if (_startupError is not null)
+            status = status with { Message = $"{_startupError} {status.Message}", IsError = true };
+
+        _form.SetStatus(status);
     }
 
     private static MonitorStatus CurrentStatus(Settings? settings) => new(settings switch
@@ -73,7 +78,7 @@ internal sealed class TrayApplication : ApplicationContext
                 if (status.MonitorUnavailable)
                     _monitorError = status;
 
-                _form.SetStatus(status);
+                SetStatus(status);
             });
         }
         catch (InvalidOperationException) when (_form.Disposing || _form.IsDisposed || !_form.IsHandleCreated)
@@ -97,6 +102,7 @@ internal sealed class TrayApplication : ApplicationContext
             _monitor.Dispose();
             _tray.Dispose();
             _menu.Dispose();
+            _form.Dispose();
         }
 
         base.Dispose(disposing);
