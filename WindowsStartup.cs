@@ -6,6 +6,7 @@ namespace VpnOnFocus;
 internal static class WindowsStartup
 {
     public const string Argument = "--startup";
+    public const string UninstallArgument = "--remove-installed-startup";
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "VpnOnFocus";
 
@@ -20,12 +21,7 @@ internal static class WindowsStartup
                 return null;
             }
 
-            var executable = Environment.ProcessPath
-                ?? throw new IOException("Не удалось определить путь к приложению.");
-            var command = $"\"{executable}\" {Argument}";
-            if (string.Equals(Path.GetFileName(executable), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
-                command = $"\"{executable}\" \"{typeof(WindowsStartup).Assembly.Location}\" {Argument}";
-
+            var command = StartupCommand();
             if (command.Length > 260)
                 return "Не удалось настроить автозапуск. Путь к приложению слишком длинный.";
 
@@ -39,5 +35,30 @@ internal static class WindowsStartup
         {
             return $"Не удалось настроить автозапуск. {error.Message}";
         }
+    }
+
+    public static bool RemoveInstalledRegistration()
+    {
+        try
+        {
+            using var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+            if (string.Equals(run?.GetValue(ValueName) as string, StartupCommand(), StringComparison.OrdinalIgnoreCase))
+                run?.DeleteValue(ValueName, throwOnMissingValue: false);
+
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private static string StartupCommand()
+    {
+        var executable = Environment.ProcessPath
+            ?? throw new IOException("Не удалось определить путь к приложению.");
+        return string.Equals(Path.GetFileName(executable), "dotnet.exe", StringComparison.OrdinalIgnoreCase)
+            ? $"\"{executable}\" \"{typeof(WindowsStartup).Assembly.Location}\" {Argument}"
+            : $"\"{executable}\" {Argument}";
     }
 }

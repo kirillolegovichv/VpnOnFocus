@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
+    <Compile Remove="installer\MsiDatabase.cs" />
   </ItemGroup>
 </Project>

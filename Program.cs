@@ -7,6 +7,12 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Contains(WindowsStartup.UninstallArgument, StringComparer.OrdinalIgnoreCase))
+        {
+            Environment.ExitCode = WindowsStartup.RemoveInstalledRegistration() ? 0 : 1;
+            return;
+        }
+
         var startInTray = args.Contains(WindowsStartup.Argument, StringComparer.OrdinalIgnoreCase);
         using var instance = new Mutex(true, @"Local\VpnOnFocus", out var firstInstance);
         ApplicationConfiguration.Initialize();
