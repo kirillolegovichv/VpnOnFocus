@@ -10,14 +10,9 @@ internal sealed class SettingsForm : Form
         AutoSize = true,
         Anchor = AnchorStyles.Left
     };
-    private readonly CheckedListBox _apps = new()
-    {
-        Dock = DockStyle.Fill,
-        CheckOnClick = true,
-        IntegralHeight = false,
-        DisplayMember = nameof(AppRule.Name),
-        AccessibleName = "Приложения для включения VPN"
-    };
+    private readonly TabControl _appTabs = new() { Dock = DockStyle.Fill };
+    private readonly CheckedListBox _connectApps = AppList("Приложения для включения VPN");
+    private readonly CheckedListBox _disconnectApps = AppList("Приложения для отключения VPN");
     private readonly Label _status = new()
     {
         Dock = DockStyle.Fill,
@@ -35,7 +30,7 @@ internal sealed class SettingsForm : Form
     {
         _save = save;
         _initialProfile = settings.WindowsProfile;
-        _addedApps = new List<AppRule>(settings.Applications);
+        _addedApps = new List<AppRule>(settings.Applications.Concat(settings.DisconnectApplications));
         _startWithWindows.Checked = settings.StartWithWindows;
 
         Text = "VPN при открытии приложений";
@@ -49,7 +44,7 @@ internal sealed class SettingsForm : Form
         var refresh = new Button { Text = "Обновить список", AutoSize = true };
         refresh.Click += (_, _) =>
         {
-            RefreshApplications(CheckedApps());
+            RefreshApplications();
             if (IsWindowsVpn)
                 LoadProfiles();
         };
@@ -97,8 +92,10 @@ internal sealed class SettingsForm : Form
         layout.Controls.Add(heading, 0, 0);
         layout.Controls.Add(Field("VPN-клиент", _client), 0, 1);
         layout.Controls.Add(_profileRow, 0, 2);
-        layout.Controls.Add(Caption("Подключать VPN для этих приложений"), 0, 3);
-        layout.Controls.Add(_apps, 0, 4);
+        AddAppTab("Подключать VPN", _connectApps, _disconnectApps);
+        AddAppTab("Отключать VPN", _disconnectApps, _connectApps);
+        layout.Controls.Add(Caption("Приложения"), 0, 3);
+        layout.Controls.Add(_appTabs, 0, 4);
         layout.Controls.Add(actions, 0, 5);
         layout.Controls.Add(_startWithWindows, 0, 6);
         layout.Controls.Add(footer, 0, 7);
@@ -111,13 +108,38 @@ internal sealed class SettingsForm : Form
                 LoadProfiles();
         };
         _client.SelectedIndex = settings.Vpn == VpnKind.Windows ? 1 : 0;
-        _apps.SelectedIndexChanged += (_, _) => _hints.SetToolTip(_apps, (_apps.SelectedItem as AppRule)?.Value);
-        RefreshApplications(settings.Applications);
+        RefreshApplications(settings.Applications, settings.DisconnectApplications);
     }
 
     private bool IsWindowsVpn => _client.SelectedIndex == 1;
 
     private static Label Caption(string text) => new() { Text = text, AutoSize = true, Anchor = AnchorStyles.Left };
+
+    private static CheckedListBox AppList(string accessibleName) => new()
+    {
+        Dock = DockStyle.Fill,
+        CheckOnClick = true,
+        IntegralHeight = false,
+        DisplayMember = nameof(AppRule.Name),
+        AccessibleName = accessibleName
+    };
+
+    private void AddAppTab(string title, CheckedListBox apps, CheckedListBox otherApps)
+    {
+        var tab = new TabPage(title);
+        tab.Controls.Add(apps);
+        _appTabs.TabPages.Add(tab);
+        apps.SelectedIndexChanged += (_, _) => _hints.SetToolTip(apps, (apps.SelectedItem as AppRule)?.Value);
+        apps.ItemCheck += (_, e) =>
+        {
+            if (e.NewValue != CheckState.Checked)
+                return;
+
+            var otherIndex = otherApps.Items.IndexOf(apps.Items[e.Index]);
+            if (otherIndex >= 0)
+                otherApps.SetItemChecked(otherIndex, false);
+        };
+    }
 
     private static TableLayoutPanel Field(string title, Control field)
     {
@@ -147,12 +169,14 @@ internal sealed class SettingsForm : Form
         }
     }
 
-    private AppRule[] CheckedApps() => _apps.CheckedItems.Cast<AppRule>().ToArray();
+    private static AppRule[] CheckedApps(CheckedListBox apps) => apps.CheckedItems.Cast<AppRule>().ToArray();
 
-    private void RefreshApplications(AppRule[] selected)
+    private void RefreshApplications() => RefreshApplications(CheckedApps(_connectApps), CheckedApps(_disconnectApps));
+
+    private void RefreshApplications(AppRule[] connect, AppRule[] disconnect)
     {
         var options = new List<AppRule>();
-        foreach (var rule in Settings.DefaultApplications.Concat(_addedApps).Concat(selected))
+        foreach (var rule in Settings.DefaultApplications.Concat(_addedApps).Concat(connect).Concat(disconnect))
         {
             if (!options.Any(rule.SameIdentity))
                 options.Add(rule);
@@ -168,16 +192,23 @@ internal sealed class SettingsForm : Form
                 options.Add(app.ToRule());
         }
 
-        _apps.BeginUpdate();
+        var sorted = options.OrderBy(rule => rule.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        FillAppList(_connectApps, sorted, connect);
+        FillAppList(_disconnectApps, sorted, disconnect);
+    }
+
+    private static void FillAppList(CheckedListBox apps, AppRule[] options, AppRule[] selected)
+    {
+        apps.BeginUpdate();
         try
         {
-            _apps.Items.Clear();
-            foreach (var option in options.OrderBy(rule => rule.Name, StringComparer.CurrentCultureIgnoreCase))
-                _apps.Items.Add(option, selected.Any(option.SameIdentity));
+            apps.Items.Clear();
+            foreach (var option in options)
+                apps.Items.Add(option, selected.Any(option.SameIdentity));
         }
         finally
         {
-            _apps.EndUpdate();
+            apps.EndUpdate();
         }
     }
 
@@ -193,10 +224,12 @@ internal sealed class SettingsForm : Form
             return;
 
         var app = new WindowApp(picker.FileName, null);
-        var rule = _apps.Items.Cast<AppRule>().FirstOrDefault(option => option.Matches(app)) ?? app.ToRule();
+        var rule = _connectApps.Items.Cast<AppRule>().FirstOrDefault(option => option.Matches(app)) ?? app.ToRule();
         if (!_addedApps.Any(rule.SameIdentity))
             _addedApps.Add(rule);
-        RefreshApplications([.. CheckedApps(), rule]);
+        RefreshApplications();
+        var selectedList = _appTabs.SelectedIndex == 1 ? _disconnectApps : _connectApps;
+        selectedList.SetItemChecked(selectedList.Items.IndexOf(rule), true);
     }
 
     private void Save()
@@ -208,9 +241,11 @@ internal sealed class SettingsForm : Form
             return;
         }
 
-        _save(new Settings(IsWindowsVpn ? VpnKind.Windows : VpnKind.Happ, IsWindowsVpn ? profile : null, CheckedApps())
+        _save(new Settings(IsWindowsVpn ? VpnKind.Windows : VpnKind.Happ, IsWindowsVpn ? profile : null,
+            CheckedApps(_connectApps))
         {
-            StartWithWindows = _startWithWindows.Checked
+            StartWithWindows = _startWithWindows.Checked,
+            DisconnectApplications = CheckedApps(_disconnectApps)
         });
     }
 

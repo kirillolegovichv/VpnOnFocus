@@ -29,6 +29,10 @@ internal sealed record VpnProfile(string Name, string Phonebook)
 internal sealed record Settings(VpnKind Vpn, VpnProfile? WindowsProfile, AppRule[] Applications)
 {
     public bool StartWithWindows { get; init; } = true;
+    public AppRule[] DisconnectApplications { get; init; } = [];
+
+    [JsonIgnore]
+    public bool HasAppRules => Applications.Length > 0 || DisconnectApplications.Length > 0;
 
     public static readonly AppRule[] DefaultApplications =
     [
@@ -56,9 +60,7 @@ internal static class SettingsFile
         {
             using var stream = File.OpenRead(FilePath);
             var settings = JsonSerializer.Deserialize<Settings>(stream, JsonOptions);
-            if (settings?.Applications is null ||
-                settings.Applications.Any(rule => rule is null || string.IsNullOrWhiteSpace(rule.Name) ||
-                                                   string.IsNullOrWhiteSpace(rule.Value)) ||
+            if (settings is null || HasInvalidRules(settings.Applications) || HasInvalidRules(settings.DisconnectApplications) ||
                 (settings.Vpn == VpnKind.Windows && (settings.WindowsProfile is not { } profile ||
                     string.IsNullOrWhiteSpace(profile.Name) || string.IsNullOrWhiteSpace(profile.Phonebook))))
             {
@@ -76,6 +78,9 @@ internal static class SettingsFile
             return null;
         }
     }
+
+    private static bool HasInvalidRules(AppRule[]? rules) => rules is null ||
+        rules.Any(rule => rule is null || string.IsNullOrWhiteSpace(rule.Name) || string.IsNullOrWhiteSpace(rule.Value));
 
     public static void Save(Settings settings)
     {

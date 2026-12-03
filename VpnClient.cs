@@ -3,31 +3,46 @@ using System.Text;
 
 namespace VpnOnFocus;
 
+internal enum VpnAction { Connect, Disconnect }
+
 internal static class VpnClient
 {
-    public static async Task<string> ConnectAsync(Settings settings, CancellationToken cancellationToken)
+    public static async Task<string> ApplyAsync(Settings settings, VpnAction action, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var disconnect = action == VpnAction.Disconnect;
         if (settings.Vpn == VpnKind.Happ)
         {
-            using var request = Process.Start(new ProcessStartInfo("happ://connect")
+            var link = disconnect ? "happ://disconnect" : "happ://connect";
+            using var request = Process.Start(new ProcessStartInfo(link)
             {
                 UseShellExecute = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             });
-            return "Команда подключения отправлена в Happ";
+            return disconnect ? "Команда отключения отправлена в Happ" : "Команда подключения отправлена в Happ";
         }
 
         var profile = settings.WindowsProfile!;
-        var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "rasdial.exe"))
+        var executable = disconnect ? "rasphone.exe" : "rasdial.exe";
+        var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, executable))
         {
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        startInfo.ArgumentList.Add(profile.Name);
-        startInfo.ArgumentList.Add($"/phonebook:{profile.Phonebook}");
+        if (disconnect)
+        {
+            startInfo.ArgumentList.Add("-f");
+            startInfo.ArgumentList.Add(profile.Phonebook);
+            startInfo.ArgumentList.Add("-h");
+            startInfo.ArgumentList.Add(profile.Name);
+        }
+        else
+        {
+            startInfo.ArgumentList.Add(profile.Name);
+            startInfo.ArgumentList.Add($"/phonebook:{profile.Phonebook}");
+        }
 
-        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Не удалось запустить rasdial.");
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException($"Не удалось запустить {executable}.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromMinutes(2));
         try
@@ -49,7 +64,9 @@ internal static class VpnClient
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"VPN Windows вернул код {process.ExitCode}.");
 
-        return $"VPN Windows подключён ({profile.Name})";
+        return disconnect
+            ? $"Команда отключения VPN Windows выполнена ({profile.Name})"
+            : $"VPN Windows подключён ({profile.Name})";
     }
 
     public static IReadOnlyList<VpnProfile> ReadWindowsProfiles()

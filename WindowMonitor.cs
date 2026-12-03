@@ -24,8 +24,9 @@ internal sealed class WindowMonitor : IDisposable
     private Settings? _requestedSettings;
     private Settings? _settings;
     private nint _foreground;
-    private ConnectRequest? _pending;
-    private Task? _connection;
+    private VpnRequest? _pending;
+    private Task? _vpnOperation;
+    private VpnAction? _lastAction;
     private long _lastHappLaunch = -HappLaunchWindowMilliseconds;
 
     public WindowMonitor(Settings? settings, Action<MonitorStatus> report)
@@ -86,21 +87,22 @@ internal sealed class WindowMonitor : IDisposable
         {
             _settings = requested;
             _pending = null;
+            _lastAction = null;
             _foreground = 0;
             _windows.Clear();
 
-            if (_settings?.Applications.Length > 0)
+            if (_settings?.HasAppRules == true)
             {
                 foreach (var window in WindowCatalog.OpenWindows())
                     GetWatchedWindow(window);
             }
         }
 
-        if (_settings?.Applications.Length is not > 0)
+        if (_settings?.HasAppRules != true)
             return;
 
         ObserveForeground(GetForegroundWindow());
-        if (_pending is not { } request || _connection is { IsCompleted: false })
+        if (_pending is not { } request || _vpnOperation is { IsCompleted: false })
             return;
 
         _pending = null;
@@ -108,12 +110,12 @@ internal sealed class WindowMonitor : IDisposable
             _lastHappLaunch = Environment.TickCount64;
 
         var cancellation = _shutdown.Token;
-        _connection = Task.Run(() => ConnectAsync(request, cancellation));
+        _vpnOperation = Task.Run(() => ApplyVpnAsync(request, cancellation));
     }
 
     private void OnWindowEvent(nint hook, uint type, nint window, int objectId, int childId, uint threadId, uint time)
     {
-        if (window == 0 || objectId != 0 || childId != 0 || _settings?.Applications.Length is not > 0)
+        if (window == 0 || objectId != 0 || childId != 0 || _settings?.HasAppRules != true)
             return;
 
         switch (type)
@@ -167,11 +169,13 @@ internal sealed class WindowMonitor : IDisposable
         if (!WindowCatalog.IsAppWindow(window, processId, foreground) || WindowCatalog.Identify(window, processId) is not { } app)
             return null;
 
-        var rule = Array.Find(_settings!.Applications, rule => rule.Matches(app));
+        var disconnectRule = Array.Find(_settings!.DisconnectApplications, rule => rule.Matches(app));
+        var rule = disconnectRule ?? Array.Find(_settings.Applications, rule => rule.Matches(app));
         if (rule is null)
             return null;
 
-        var result = new WatchedWindow(processId, rule.Name, IsZoomed(window),
+        var action = disconnectRule is null ? VpnAction.Connect : VpnAction.Disconnect;
+        var result = new WatchedWindow(processId, rule.Name, action, IsZoomed(window),
             string.Equals(Path.GetFileName(app.ExecutablePath), "Happ.exe", StringComparison.OrdinalIgnoreCase));
         _windows[window] = result;
         return result;
@@ -181,22 +185,23 @@ internal sealed class WindowMonitor : IDisposable
     {
         var now = Environment.TickCount64;
         // Opening or restoring a window can also emit a foreground and a resize event.
-        if (now - window.LastActivation < 300)
+        if (now - window.LastActivation < 300 && _lastAction == window.Action)
             return;
 
         window.LastActivation = now;
         if (_settings!.Vpn == VpnKind.Happ && window.IsHapp && now - _lastHappLaunch < HappLaunchWindowMilliseconds)
             return;
 
-        _pending = new ConnectRequest(_settings, window.AppName);
+        _lastAction = window.Action;
+        _pending = new VpnRequest(_settings, window.AppName, window.Action);
     }
 
-    private async Task ConnectAsync(ConnectRequest request, CancellationToken cancellation)
+    private async Task ApplyVpnAsync(VpnRequest request, CancellationToken cancellation)
     {
         MonitorStatus status;
         try
         {
-            var result = await VpnClient.ConnectAsync(request.Settings, cancellation).ConfigureAwait(false);
+            var result = await VpnClient.ApplyAsync(request.Settings, request.Action, cancellation).ConfigureAwait(false);
             status = new MonitorStatus($"{DateTime.Now:HH:mm} · {request.AppName} · {result}");
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -220,18 +225,19 @@ internal sealed class WindowMonitor : IDisposable
     {
         _shutdown.Cancel();
         _thread.Join();
-        if (_connection is null || _connection.IsCompleted)
+        if (_vpnOperation is null || _vpnOperation.IsCompleted)
             _shutdown.Dispose();
         else
-            _ = _connection.ContinueWith(_ => _shutdown.Dispose(), TaskScheduler.Default);
+            _ = _vpnOperation.ContinueWith(_ => _shutdown.Dispose(), TaskScheduler.Default);
     }
 
-    private sealed record ConnectRequest(Settings Settings, string AppName);
+    private sealed record VpnRequest(Settings Settings, string AppName, VpnAction Action);
 
-    private sealed class WatchedWindow(uint processId, string appName, bool maximized, bool isHapp)
+    private sealed class WatchedWindow(uint processId, string appName, VpnAction action, bool maximized, bool isHapp)
     {
         public uint ProcessId { get; } = processId;
         public string AppName { get; } = appName;
+        public VpnAction Action { get; } = action;
         public bool IsHapp { get; } = isHapp;
         public bool Maximized { get; set; } = maximized;
         public long LastActivation { get; set; } = -300;
